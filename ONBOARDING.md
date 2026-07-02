@@ -26,6 +26,7 @@ mySyncFromScratch/
     index.js                ← единственный файл сервера
     test/
       sync.test.js          ← 8 интеграционных тестов sync
+      smoke.test.js         ← 4 end-to-end smoke теста
     package.json
   app/                      ← CLI-клиент
     index.js                ← единственный файл клиента
@@ -37,35 +38,38 @@ mySyncFromScratch/
 
 **Нет**: монорепозитория, workspaces, билд-степа, кодогенерации, линтера, тайпчекера, CI.
 
+**Порт**: сервер на `PORT` env (по умолчанию 3001). Клиент читает `SERVER_PORT` env (по умолчанию 3001).
+
 ## Архитектура
 
 ```
-┌───────────────────────────────────────────────────┐
-│                   Yjs Doc (in memory)              │
-│  ┌──────────────┐  ┌──────────────┐                │
-│  │   records     │  │   taskOrder  │   ← Y.Map     │
-│  │  (Y.Map)      │  │   (Y.Array)  │                │
-│  └──────────────┘  └──────────────┘                │
-│          │                                          │
-│  ┌───────┴──────────────────────┐                   │
-│  │     SQLite persistence       │                   │
-│  │  meta(key, value) BLOB      │                   │
-│  │  key='state' → full Yjs     │                   │
-│  └──────────────────────────────┘                   │
-└───────────────────────────────────────────────────┘
+┌────────────────────────────────────────────────────┐
+│                 Yjs Doc (in memory)                 │
+│  ┌──────────────┐   ┌──────────────┐                │
+│  │   records    │   │  taskOrder   │   ← Y.Map/Y.Array
+│  │  (Y.Map)     │   │  (Y.Array)   │                │
+│  └──────────────┘   └──────────────┘                │
+│          │                                           │
+│  doc.on('update') — observer                         │
+│  ─────────────────→ append to oplog                 │
+└────────────────────────────────────────────────────┘
          │
          │ POST /sync { state_vector, update }
          ▼
-┌───────────────────────────────────────────────────┐
-│               Сервер (backend/)                    │
-│  Yjs Doc (in memory) + SQLite persistence          │
-│  POST /sync → merge + diff → respond               │
-│  POST /reset → clear records                       │
-└───────────────────────────────────────────────────┘
+┌────────────────────────────────────────────────────┐
+│               Сервер (backend/)                     │
+│  Yjs Doc (in memory)                                │
+│  SQLite: oplog (append-only)                        │
+│  Compaction: 5 мин → snapshot в 1 строку            │
+│  POST /sync → merge + diff → respond                │
+│  POST /reset → clear records                        │
+└────────────────────────────────────────────────────┘
 ```
 
-- **Клиент и сервер — симметричны**: оба хранят Yjs Doc, оба персистят в SQLite
-- **Sync**: клиент отправляет свой state_vector (что знает) и update (свои изменения). Сервер отвечает diff'ом того, чего клиенту не хватает. Никакой кастомной логики merge
+- **Клиент и сервер — симметричны**: оба хранят Yjs Doc, оба персистят через `oplog`
+- **Persistence**: `doc.on('update')` ловит каждую мутацию и пишет `INSERT INTO oplog`. Краш между применением изменения и записью невозможен — observer вызывается синхронно внутри `Y.applyUpdate()`
+- **Compaction**: раз в 5 мин (сервер) / час (клиент) — `DELETE + INSERT snapshot` в одной SQLite транзакции
+- **Sync**: клиент отправляет `state_vector` (что знает) и `update` (свои изменения). Сервер отвечает diff'ом того, чего клиенту не хватает. Без кастомной логики merge
 - **CRDT**: Yjs field-level merge, Lamport timestamps. Два устройства, меняющие разные поля одной задачи — оба изменения сохраняются
 
 ## Sync-протокол
@@ -86,10 +90,14 @@ Yjs гарантирует идемпотентность: применить о
 
 ```bash
 cd backend
-npm test              # node --test — 8 tests, ~4s
+npm test              # node --test — 12 tests, ~4s
 ```
 
-Тесты поднимают реальный Express-сервер (child process fork), тестируют через HTTP. Каждый тест — отдельный сервер с чистой `sync.db`. Без моков.
+**8 sync-тестов** (`test/sync.test.js`): convergence, field-level merge, conflict, idempotency, cold start, soft delete, incremental, persistence.
+
+**4 smoke-теста** (`test/smoke.test.js`): запускают реальный CLI-клиент через `child_process`, проверяют end-to-end сценарии.
+
+Все тесты поднимают реальный Express-сервер (child process fork), без моков. Каждый sync-тест — отдельный сервер с чистой `sync.db`. Клиентские smoke-тесты используют `SERVER_PORT` env.
 
 ## Как добавить новую фичу
 
@@ -134,8 +142,9 @@ order.push(['task::uuid'])
 
 | Симптом | Куда смотреть |
 |---|---|
-| Тесты не проходят | `backend/test/sync.test.js` — возможно, stale DB в `/tmp/sync-test-*` |
-| Данные не сохраняются | `backend/index.js:loadState()` / `saveState()` |
+| Тесты не проходят | stale DB в `/tmp/smoke-test-*` или `/tmp/sync-test-*`. Удалить вручную |
+| Данные теряются при краше | `doc.on('update')` observer в `backend/index.js` — проверь что INSERT в `oplog` выполняется |
+| Oplog растёт бесконтрольно | `compactOplog()` — проверь что `setInterval` активен (сервер: 5 мин, клиент: 1 час) |
 | Конфликт не мержится | Yjs Y.Map LWW — проверь что оба клиента редактируют разные ключи |
 | Клиент не видит новые данные | Убедись что сервер запущен. `POST /sync` возвращает update? |
 | Несовместимость с прошлой версией | Удали `sync.db` и `app/data-*.db` — формат изменился |
