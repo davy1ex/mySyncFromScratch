@@ -5,10 +5,15 @@ const path = require('path')
 const Y = require('yjs')
 
 const DEVICE = process.argv[2] || 'device-unknown'
-const SERVER_PORT = 3001
+const SERVER_PORT = process.env.SERVER_PORT || 3001
 const DB_PATH = path.join(__dirname, `data-${DEVICE}.db`)
+const COMPACT_INTERVAL_MS = 60 * 60 * 1000
 
 const db = new Database(DB_PATH)
+db.exec(`CREATE TABLE IF NOT EXISTS oplog (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  data BLOB NOT NULL
+)`)
 db.exec(`CREATE TABLE IF NOT EXISTS meta (
   key TEXT PRIMARY KEY,
   value BLOB
@@ -17,19 +22,38 @@ db.exec(`CREATE TABLE IF NOT EXISTS meta (
 const doc = new Y.Doc()
 
 function loadState() {
-  const row = db.prepare(`SELECT value FROM meta WHERE key = 'state'`).get()
-  if (row) {
-    Y.applyUpdate(doc, row.value)
+  const rows = db.prepare('SELECT data FROM oplog ORDER BY seq').all()
+  for (const row of rows) {
+    Y.applyUpdate(doc, row.data)
   }
 }
 
-function saveState() {
-  const update = Buffer.from(Y.encodeStateAsUpdate(doc))
-  db.prepare(`INSERT INTO meta (key, value) VALUES ('state', ?) ON CONFLICT(key) DO UPDATE SET value = ?`)
-    .run(update, update)
+function setupObserver() {
+  doc.on('update', (update) => {
+    db.prepare('INSERT INTO oplog (data) VALUES (?)').run(Buffer.from(update))
+  })
+}
+
+function compactOplog() {
+  const tx = db.transaction(() => {
+    const data = Buffer.from(Y.encodeStateAsUpdate(doc))
+    db.prepare('DELETE FROM oplog').run()
+    db.prepare('INSERT INTO oplog (data) VALUES (?)').run(data)
+  })
+  tx()
+}
+
+function startCompactionTimer() {
+  const timer = setInterval(() => {
+    const cnt = db.prepare('SELECT COUNT(*) as c FROM oplog').get()
+    if (cnt.c > 5) compactOplog()
+  }, COMPACT_INTERVAL_MS)
+  timer.unref()
 }
 
 loadState()
+setupObserver()
+startCompactionTimer()
 
 function addTask(title, done) {
   const id = randomUUID()
@@ -106,8 +130,6 @@ async function sync() {
     Y.applyUpdate(doc, Buffer.from(result.update, 'base64'))
   }
 
-  saveState()
-
   const newSV = Buffer.from(Y.encodeStateVector(doc))
   db.prepare(`INSERT INTO meta (key, value) VALUES ('sv', ?) ON CONFLICT(key) DO UPDATE SET value = ?`)
     .run(newSV, newSV)
@@ -131,7 +153,6 @@ async function main() {
         addTask('Demo task')
       }
     })
-    saveState()
   }
 
   console.log('  before sync:')
